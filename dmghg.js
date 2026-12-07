@@ -456,7 +456,7 @@ async function toMaccmsVod(data) {
       ? `已解析 ${okEps}/${totalEps} 集` + (errs ? `；失败：${errs}` : '')
       : `全部解析失败 ${totalEps} 集：${errs}`;
   }
-  const diagTag = `【v4 n${diag.node} b:${diag.base} p:${diag.play}】`;
+  const diagTag = `【v5 n${diag.node} b:${diag.base} p:${diag.play}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
@@ -507,7 +507,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v4',
+          name: '动漫共和国·v5',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
@@ -518,13 +518,13 @@ async function handle(req, res) {
     if (u.pathname === '/api/vod') {
       const ac = q.get('ac') || '';
       const wd = q.get('wd') || '';
-      const tid = q.get('tid') || '';
+      const tid = q.get('tid') || q.get('t') || '';
       const pg = parseInt(q.get('pg') || q.get('page') || '1', 10) || 1;
       const limit = parseInt(q.get('limit') || '24', 10) || 24;
-      const id = q.get('id') || '';
+      const id = q.get('id') || q.get('ids') || '';
 
       if (ac === 'class') return json(res, 200, maccmsResponse(classList()));
-      if (ac === 'detail' && id) return json(res, 200, await detail(id));
+      if (ac === 'detail' && id) return json(res, 200, maccmsResponse([await detail(id)]));
       if (wd) return json(res, 200, maccmsResponse(await search(wd)));
       const items = await listVods(tid, pg, limit);
       return json(res, 200, pagedResponse(items, pg, limit));
