@@ -403,19 +403,33 @@ async function toMaccmsVod(data) {
   const parts = data.parts ?? [];
   const vodId = data.id;
   const fromList = [], urlList = [];
+  let totalEps = 0, okEps = 0;
+  const errSet = new Set();
   for (const u of parts) {
     if (!u.play || !Array.isArray(u.part)) continue;
     const eps = u.part.filter(l => typeof l === 'string' && l.trim());
     if (!eps.length) continue;
-    const resolved = await poolMap(eps, 10, async (ep) => {
-      try { const direct = await resolveDirect(vodId, u.play, ep); return [clean(ep), direct]; }
-      catch (_) { return null; }
+    const resolved = await poolMap(eps, 6, async (ep) => {
+      try { const direct = await resolveDirect(vodId, u.play, ep); return [clean(ep), direct, null]; }
+      catch (e) { return [null, null, String((e && e.message) || e).slice(0, 80)]; }
     });
-    const epUrls = resolved.filter(Boolean).map(([name, direct]) => `${name}$${direct}`);
+    const epUrls = [];
+    for (const r of resolved) {
+      totalEps++;
+      if (r && r[1]) { okEps++; epUrls.push(`${r[0]}$${r[1]}`); }
+      else if (r && r[2]) { errSet.add(r[2]); }
+    }
     if (epUrls.length) {
       fromList.push(clean(u.play_zh || u.play || ''));
       urlList.push(epUrls.join('#'));
     }
+  }
+  let remarks = '';
+  if (totalEps > 0) {
+    const errs = [...errSet].slice(0, 3).join(' | ');
+    remarks = okEps > 0
+      ? `已解析 ${okEps}/${totalEps} 集` + (errs ? `；失败：${errs}` : '')
+      : `全部解析失败 ${totalEps} 集：${errs}`;
   }
   return {
     vod_id: String(data.id ?? ''),
@@ -427,6 +441,7 @@ async function toMaccmsVod(data) {
     vod_actor: String(data.actor ?? ''),
     vod_director: String(data.director ?? ''),
     vod_content: String(data.content ?? ''),
+    vod_remarks: remarks,
     vod_play_from: fromList.join('$$$'),
     vod_play_url: urlList.join('$$$'),
   };
