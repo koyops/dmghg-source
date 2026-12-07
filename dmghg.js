@@ -114,6 +114,27 @@ const CLASS_MAP = {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
+// ===== v4 诊断：上游 TCP 连通自检，结果带到卡片/详情可见字段 =====
+const diag = { node: String(process.versions.node || '?'), base: '?', play: '?' };
+const PLAY_HOST = 'jxbfdm.cenmo.fun';
+function probeHost(host, key) {
+  return new Promise(res => {
+    let done = false;
+    const finish = v => { if (!done) { done = true; diag[key] = v; res(); } };
+    let sock;
+    try { sock = net.connect(80, host, () => { try { sock.destroy(); } catch (_) {} finish('ok'); }); }
+    catch (e) { return finish('err:' + (e.code || 'init')); }
+    sock.setTimeout(3000);
+    sock.once('timeout', () => { try { sock.destroy(); } catch (_) {} finish('timeout'); });
+    sock.once('error', e => finish('err:' + (e.code || String(e.message).slice(0, 18))));
+  });
+}
+function runProbes() {
+  let baseHost = '?';
+  try { baseHost = new URL(BASE).hostname; } catch (_) {}
+  Promise.all([probeHost(baseHost, 'base'), probeHost(PLAY_HOST, 'play')]).catch(() => {});
+}
+
 // ===== 原始 HTTP（原生 net.Socket，绕开 http.request 连接层；Node 18/25 兼容）=====
 
 function parseHttp(buf) {
@@ -219,7 +240,7 @@ function mapCard(o) {
     vod_id: String(o.id ?? ''),
     vod_name: String(o.name ?? ''),
     vod_pic: o.pic ?? '',
-    vod_remarks: String(o.continu ?? o.remarks ?? ''),
+    vod_remarks: `b:${diag.base} p:${diag.play} ` + String(o.continu ?? o.remarks ?? ''),
     type_name: String(o.type ?? o.typename ?? ''),
     vod_year: String(o.year ?? ''),
     vod_area: String(o.area ?? ''),
@@ -377,11 +398,15 @@ async function resolvePlayLine(t) {
 }
 
 async function resolveDirect(vodId, play, part) {
-  const lines = await apiGet('/pc/video/play', { id: vodId, play, part });
+  let lines;
+  try { lines = await apiGet('/pc/video/play', { id: vodId, play, part }); }
+  catch (e) { throw new Error('[play接口] ' + String((e && e.message) || e).slice(0, 50)); }
+  let lastErr = '此剧集暂无可用线路';
   for (const t of lines) {
-    try { const rs = await resolvePlayLine(t); for (const r of rs) return r.url; } catch (_) { /* 单线路失败跳过 */ }
+    try { const rs = await resolvePlayLine(t); for (const r of rs) return r.url; }
+    catch (e) { lastErr = '[解析] ' + String((e && e.message) || e).slice(0, 50); }
   }
-  throw new Error('此剧集暂无可用线路');
+  throw new Error(lastErr);
 }
 
 // 并发池：对齐 Python ThreadPoolExecutor 上限，避免一次性打爆连接。
@@ -431,6 +456,8 @@ async function toMaccmsVod(data) {
       ? `已解析 ${okEps}/${totalEps} 集` + (errs ? `；失败：${errs}` : '')
       : `全部解析失败 ${totalEps} 集：${errs}`;
   }
+  const diagTag = `【v4 n${diag.node} b:${diag.base} p:${diag.play}】`;
+  const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
     vod_name: String(data.name ?? ''),
@@ -438,9 +465,9 @@ async function toMaccmsVod(data) {
     vod_year: String(data.year ?? ''),
     vod_area: String(data.area ?? ''),
     type_name: String(data.type ?? ''),
-    vod_actor: String(data.actor ?? ''),
+    vod_actor: diagLine,
     vod_director: String(data.director ?? ''),
-    vod_content: String(data.content ?? '') + (remarks ? `\n【v3诊断】${remarks}` : ''),
+    vod_content: diagLine + '\n' + String(data.content ?? ''),
     vod_remarks: remarks,
     vod_play_from: fromList.join('$$$'),
     vod_play_url: urlList.join('$$$'),
@@ -480,7 +507,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v3',
+          name: '动漫共和国·v4',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
@@ -519,4 +546,5 @@ exports.start = async () => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1');
   });
+  runProbes();
 };
