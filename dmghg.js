@@ -440,7 +440,7 @@ async function toMaccmsVod(data) {
     type_name: String(data.type ?? ''),
     vod_actor: String(data.actor ?? ''),
     vod_director: String(data.director ?? ''),
-    vod_content: String(data.content ?? ''),
+    vod_content: String(data.content ?? '') + (remarks ? `\n【v3诊断】${remarks}` : ''),
     vod_remarks: remarks,
     vod_play_from: fromList.join('$$$'),
     vod_play_url: urlList.join('$$$'),
@@ -480,7 +480,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国',
+          name: '动漫共和国·v3',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
