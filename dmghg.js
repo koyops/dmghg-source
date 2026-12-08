@@ -114,15 +114,17 @@ const CLASS_MAP = {
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
-// ===== v4 诊断：上游 TCP 连通自检，结果带到卡片/详情可见字段 =====
-const diag = { node: String(process.versions.node || '?'), base: '?', play: '?' };
+// ===== v5 诊断：上游 TCP 连通自检（主站/解析端/m3u8 主链/分片 CDN），结果带到可见字段 =====
+const diag = { node: String(process.versions.node || '?'), base: '?', play: '?', m3u8: '?', seg: '?' };
 const PLAY_HOST = 'jxbfdm.cenmo.fun';
-function probeHost(host, key) {
+const M3U8_HOST = 'm3bkbfdm.hzhcbkj.cn';
+const SEG_HOST = 'hw2.a.kwimgs.com';
+function probeHost(host, port, key) {
   return new Promise(res => {
     let done = false;
     const finish = v => { if (!done) { done = true; diag[key] = v; res(); } };
     let sock;
-    try { sock = net.connect(80, host, () => { try { sock.destroy(); } catch (_) {} finish('ok'); }); }
+    try { sock = net.connect(port, host, () => { try { sock.destroy(); } catch (_) {} finish('ok'); }); }
     catch (e) { return finish('err:' + (e.code || 'init')); }
     sock.setTimeout(3000);
     sock.once('timeout', () => { try { sock.destroy(); } catch (_) {} finish('timeout'); });
@@ -132,7 +134,12 @@ function probeHost(host, key) {
 function runProbes() {
   let baseHost = '?';
   try { baseHost = new URL(BASE).hostname; } catch (_) {}
-  Promise.all([probeHost(baseHost, 'base'), probeHost(PLAY_HOST, 'play')]).catch(() => {});
+  Promise.all([
+    probeHost(baseHost, 80, 'base'),
+    probeHost(PLAY_HOST, 80, 'play'),
+    probeHost(M3U8_HOST, 80, 'm3u8'),
+    probeHost(SEG_HOST, 443, 'seg'),
+  ]).catch(() => {});
 }
 
 // ===== 原始 HTTP（原生 net.Socket，绕开 http.request 连接层；Node 18/25 兼容）=====
@@ -240,7 +247,7 @@ function mapCard(o) {
     vod_id: String(o.id ?? ''),
     vod_name: String(o.name ?? ''),
     vod_pic: o.pic ?? '',
-    vod_remarks: `b:${diag.base} p:${diag.play} ` + String(o.continu ?? o.remarks ?? ''),
+    vod_remarks: `b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg} ` + String(o.continu ?? o.remarks ?? ''),
     type_name: String(o.type ?? o.typename ?? ''),
     vod_year: String(o.year ?? ''),
     vod_area: String(o.area ?? ''),
@@ -390,7 +397,7 @@ async function resolvePlayLine(t) {
     results.push({
       name: clean([item.desc ?? '', item.title ?? ''].filter(Boolean).join(' ')) || '默认',
       url: O,
-      headers: { 'User-Agent': '' },
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
     });
   }
   if (!results.length) throw new Error('上游未返回可播放的媒体地址');
@@ -456,7 +463,7 @@ async function toMaccmsVod(data) {
       ? `已解析 ${okEps}/${totalEps} 集` + (errs ? `；失败：${errs}` : '')
       : `全部解析失败 ${totalEps} 集：${errs}`;
   }
-  const diagTag = `【v5 n${diag.node} b:${diag.base} p:${diag.play}】`;
+  const diagTag = `【v5 n${diag.node} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
