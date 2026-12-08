@@ -479,11 +479,17 @@ async function resolveDirect(vodId, play, part) {
   try { lines = await apiGet('/pc/video/play', { id: vodId, play, part }); }
   catch (e) { throw new Error('[play接口] ' + String((e && e.message) || e).slice(0, 50)); }
   let lastErr = '此剧集暂无可用线路';
+  const candidates = [];
   for (const t of lines) {
-    try { const rs = await resolvePlayLine(t); for (const r of rs) return { url: r.url, raw: r.raw || '', kind: r.kind || '' }; }
-    catch (e) { lastErr = '[解析] ' + String((e && e.message) || e).slice(0, 50); }
+    let rs;
+    try { rs = await resolvePlayLine(t); }
+    catch (e) { lastErr = '[解析] ' + String((e && e.message) || e).slice(0, 50); continue; }
+    for (const r of rs) candidates.push({ url: r.url, raw: r.raw || '', kind: r.kind || '' });
   }
-  throw new Error(lastErr);
+  if (!candidates.length) throw new Error(lastErr);
+  // 直链(MP4)优先于 HLS；同类型保持上游顺序（Node 稳定排序），避免占位 HLS 排在真 MP4 前被误选。
+  candidates.sort((a, b) => (b.kind === 'direct') - (a.kind === 'direct'));
+  return candidates[0];
 }
 
 // 并发池：对齐 Python ThreadPoolExecutor 上限，避免一次性打爆连接。
@@ -548,7 +554,7 @@ async function toMaccmsVod(data) {
   const rawPreview = firstRaw ? ' r:' + firstRaw.slice(0, 28) : '';
   const kindPreview = firstKind ? ' k:' + firstKind : '';
   const logPreview = rtLog.length ? ' log:[' + rtLog.slice(-5).join(' ') + ']' : '';
-  const diagTag = `【v6.4 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${kindPreview}${epPreview}${rawPreview}${logPreview}】`;
+  const diagTag = `【v6.5 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${kindPreview}${epPreview}${rawPreview}${logPreview}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
@@ -599,7 +605,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v6.4',
+          name: '动漫共和国·v6.5',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
