@@ -468,6 +468,7 @@ async function toMaccmsVod(data) {
   const vodId = data.id;
   const fromList = [], urlList = [];
   let totalEps = 0, okEps = 0;
+  let firstUrl = '';
   const errSet = new Set();
   for (const u of parts) {
     if (!u.play || !Array.isArray(u.part)) continue;
@@ -480,7 +481,7 @@ async function toMaccmsVod(data) {
     const epUrls = [];
     for (const r of resolved) {
       totalEps++;
-      if (r && r[1]) { okEps++; epUrls.push(`${r[0]}$${r[1]}`); }
+      if (r && r[1]) { okEps++; if (!firstUrl) firstUrl = r[1]; epUrls.push(`${r[0]}$${r[1]}`); }
       else if (r && r[2]) { errSet.add(r[2]); }
     }
     if (epUrls.length) {
@@ -495,7 +496,9 @@ async function toMaccmsVod(data) {
       ? `已解析 ${okEps}/${totalEps} 集` + (errs ? `；失败：${errs}` : '')
       : `全部解析失败 ${totalEps} 集：${errs}`;
   }
-  const diagTag = `【v6 n${diag.node} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}】`;
+  const proxyTag = SELF_HASH ? 'proxy:on' : 'proxy:off';
+  const epPreview = firstUrl ? ' u:' + firstUrl.slice(0, 48) : '';
+  const diagTag = `【v6.1 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${epPreview}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
@@ -546,7 +549,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v6',
+          name: '动漫共和国·v6.1',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
@@ -561,6 +564,16 @@ async function handle(req, res) {
       const pg = parseInt(q.get('pg') || q.get('page') || '1', 10) || 1;
       const limit = parseInt(q.get('limit') || '24', 10) || 24;
       const id = q.get('id') || q.get('ids') || '';
+      const play = q.get('play') || '';
+
+      // 壳 CatPaw 二次解析：详情阶段每条地址被包成 mmpaw://play?id=<成品地址>&flag=，
+      // 播放时回到本端点取 play，原样回显成品地址（catpaw 代理链或 http 直链）。
+      if (play) {
+        if (/^(catpaw:|https?:)/i.test(play)) {
+          return json(res, 200, { url: play, parse: 0, jx: 0, header: { 'User-Agent': PROXY_UA } });
+        }
+        return json(res, 200, { code: 0, msg: 'bad play id: ' + play.slice(0, 40) });
+      }
 
       if (ac === 'class') return json(res, 200, maccmsResponse(classList()));
       if (ac === 'detail' && id) return json(res, 200, maccmsResponse([await detail(id)]));
