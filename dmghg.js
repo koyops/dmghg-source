@@ -220,9 +220,23 @@ function proxyM3u8(remoteUrl) {
   return `catpaw://${SELF_HASH}/api/hls?u=${encodeURIComponent(remoteUrl)}`;
 }
 
-// 取证：detail 阶段后台自连上游 m3u8 + 首片，记录真机 NodeMobile 出站健康度到 rtLog。
+// 上游产物分两类：HLS 清单（.m3u8，需本地改写清单 + 分片透传）与单文件直链（MP4/TS 等，播放器直拉即可）。
+function mediaKind(format, url) {
+  const f = String(format || '').toUpperCase();
+  if (f.includes('HLS')) return 'hls';
+  if (f.includes('MP4') || f.includes('VIDEO') || f.includes('DIRECT') || f.includes('MPD')) return 'direct';
+  return /\.m3u8(\?|$)/i.test(url) ? 'hls' : 'direct';
+}
+// HLS 包本地 catpaw 代理；单文件直链原样回显，不经过清单改写。
+function packMedia(format, remoteUrl) {
+  return mediaKind(format, remoteUrl) === 'hls' ? proxyM3u8(remoteUrl) : remoteUrl;
+}
+
+// 取证：detail 阶段后台自连上游 HLS 清单 + 首片，记录真机 NodeMobile 出站健康度到 rtLog。
+// 单文件直链（MP4 等）不在此下载，避免大文件撑爆缓冲；连通性交由播放器起播时验证。
 async function probeOutbound(rawUrl) {
-  if (!/^https?:/i.test(rawUrl)) { rt('probe-hls', 'bad-u'); return; }
+  if (!/^https?:/i.test(rawUrl)) { rt('probe', 'bad-u'); return; }
+  if (!/\.m3u8(\?|$)/i.test(rawUrl)) { rt('probe-direct', 'direct-url'); return; }
   try {
     const r = await fetchBinary(rawUrl, 5000);
     const segLines = r.body.toString('utf8').split('\n').filter(l => l.trim() && !l.startsWith('#'));
@@ -385,7 +399,7 @@ async function resolvePlayLine(t) {
 
   // 直链直接返回
   if (Number(t.ps ?? 1) === 0 && url.startsWith('http')) {
-    return [{ name: clean(t.resolution ?? '') || '默认', url: proxyM3u8(url), headers: t.lua_header ?? {} }];
+    return [{ name: clean(t.resolution ?? '') || '默认', url, headers: t.lua_header ?? {} }];
   }
   if (!parseStr.includes('wrap_md5_id') || !parseStr.includes('build_api_client_headers')) {
     throw new Error('暂不支持此线路的播放解析规则: ' + parseStr.slice(0, 80));
@@ -450,8 +464,9 @@ async function resolvePlayLine(t) {
     if (!O.startsWith('http')) continue;
     results.push({
       name: clean([item.desc ?? '', item.title ?? ''].filter(Boolean).join(' ')) || '默认',
-      url: proxyM3u8(O),
+      url: packMedia(item.format, O),
       raw: O,
+      kind: mediaKind(item.format, O),
       headers: { 'User-Agent': PROXY_UA },
     });
   }
@@ -465,7 +480,7 @@ async function resolveDirect(vodId, play, part) {
   catch (e) { throw new Error('[play接口] ' + String((e && e.message) || e).slice(0, 50)); }
   let lastErr = '此剧集暂无可用线路';
   for (const t of lines) {
-    try { const rs = await resolvePlayLine(t); for (const r of rs) return { url: r.url, raw: r.raw || '' }; }
+    try { const rs = await resolvePlayLine(t); for (const r of rs) return { url: r.url, raw: r.raw || '', kind: r.kind || '' }; }
     catch (e) { lastErr = '[解析] ' + String((e && e.message) || e).slice(0, 50); }
   }
   throw new Error(lastErr);
@@ -491,7 +506,7 @@ async function toMaccmsVod(data) {
   const vodId = data.id;
   const fromList = [], urlList = [];
   let totalEps = 0, okEps = 0;
-  let firstUrl = '', firstRaw = '';
+  let firstUrl = '', firstRaw = '', firstKind = '';
   const errSet = new Set();
   for (const u of parts) {
     if (!u.play || !Array.isArray(u.part)) continue;
@@ -509,6 +524,7 @@ async function toMaccmsVod(data) {
         okEps++;
         if (!firstUrl) firstUrl = d.url;
         if (!firstRaw && d.raw) firstRaw = d.raw;
+        if (!firstKind && d.kind) firstKind = d.kind;
         epUrls.push(`${r[0]}$${d.url}`);
       }
       else if (r && r[2]) { errSet.add(r[2]); }
@@ -530,8 +546,9 @@ async function toMaccmsVod(data) {
   const proxyTag = SELF_HASH ? 'proxy:on' : 'proxy:off';
   const epPreview = firstUrl ? ' u:' + firstUrl.slice(0, 40) : '';
   const rawPreview = firstRaw ? ' r:' + firstRaw.slice(0, 28) : '';
+  const kindPreview = firstKind ? ' k:' + firstKind : '';
   const logPreview = rtLog.length ? ' log:[' + rtLog.slice(-5).join(' ') + ']' : '';
-  const diagTag = `【v6.3 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${epPreview}${rawPreview}${logPreview}】`;
+  const diagTag = `【v6.4 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${kindPreview}${epPreview}${rawPreview}${logPreview}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
@@ -582,7 +599,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v6.3',
+          name: '动漫共和国·v6.4',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
