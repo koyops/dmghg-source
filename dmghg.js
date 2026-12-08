@@ -119,6 +119,11 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 // ===== v5 诊断：上游 TCP 连通自检（主站/解析端/m3u8 主链/分片 CDN），结果带到可见字段 =====
 const diag = { node: String(process.versions.node || '?'), base: '?', play: '?', m3u8: '?', seg: '?' };
+// 播放阶段运行时日志（play 应答 / hls / seg），环形缓冲，详情诊断行带出最近几条。
+const rtLog = [];
+function rt(tag, msg) {
+  try { rtLog.push(tag + ':' + String(msg == null ? '' : msg).slice(0, 50)); if (rtLog.length > 12) rtLog.shift(); } catch (_) {}
+}
 const PLAY_HOST = 'jxbfdm.cenmo.fun';
 const M3U8_HOST = 'm3bkbfdm.hzhcbkj.cn';
 const SEG_HOST = 'hw2.a.kwimgs.com';
@@ -497,8 +502,9 @@ async function toMaccmsVod(data) {
       : `全部解析失败 ${totalEps} 集：${errs}`;
   }
   const proxyTag = SELF_HASH ? 'proxy:on' : 'proxy:off';
-  const epPreview = firstUrl ? ' u:' + firstUrl.slice(0, 48) : '';
-  const diagTag = `【v6.1 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${epPreview}】`;
+  const epPreview = firstUrl ? ' u:' + firstUrl.slice(0, 40) : '';
+  const logPreview = rtLog.length ? ' log:[' + rtLog.slice(-5).join(' ') + ']' : '';
+  const diagTag = `【v6.2 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${epPreview}${logPreview}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
@@ -549,7 +555,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v6.1',
+          name: '动漫共和国·v6.2',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
@@ -569,7 +575,9 @@ async function handle(req, res) {
       // 壳 CatPaw 二次解析：详情阶段每条地址被包成 mmpaw://play?id=<成品地址>&flag=，
       // 播放时回到本端点取 play，原样回显成品地址（catpaw 代理链或 http 直链）。
       if (play) {
-        if (/^(catpaw:|https?:)/i.test(play)) {
+        const kind = /^catpaw:/i.test(play) ? 'catpaw' : (/^https?:/i.test(play) ? 'http' : 'bad');
+        rt('play', kind + ':' + play.slice(0, 28));
+        if (kind !== 'bad') {
           return json(res, 200, { url: play, parse: 0, jx: 0, header: { 'User-Agent': PROXY_UA } });
         }
         return json(res, 200, { code: 0, msg: 'bad play id: ' + play.slice(0, 40) });
@@ -584,27 +592,39 @@ async function handle(req, res) {
 
     if (u.pathname === '/api/hls') {
       const raw = q.get('u') || '';
-      if (!/^https?:/i.test(raw)) return json(res, 400, { code: 0, msg: 'bad u' });
-      const r = await fetchBinary(raw);
-      if (r.status !== 200) return json(res, r.status || 502, { code: 0, msg: 'upstream ' + r.status });
-      const lines = r.body.toString('utf8').split('\n').map(line => {
-        const t = line.trim();
-        if (!t || t.startsWith('#')) return line;
-        const seg = /^https?:/i.test(t) ? t : (() => { try { return new URL(t, raw).href; } catch (_) { return t; } })();
-        return '/api/seg?u=' + encodeURIComponent(seg);
-      });
-      const out = Buffer.from(lines.join('\n'), 'utf8');
-      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Content-Length': String(out.length), 'Cache-Control': 'no-store' });
-      return res.end(out);
+      if (!/^https?:/i.test(raw)) { rt('hls', 'bad-u'); return json(res, 400, { code: 0, msg: 'bad u' }); }
+      try {
+        const r = await fetchBinary(raw);
+        if (r.status !== 200) { rt('hls', 'up ' + r.status); return json(res, r.status || 502, { code: 0, msg: 'upstream ' + r.status }); }
+        const lines = r.body.toString('utf8').split('\n').map(line => {
+          const t = line.trim();
+          if (!t || t.startsWith('#')) return line;
+          const seg = /^https?:/i.test(t) ? t : (() => { try { return new URL(t, raw).href; } catch (_) { return t; } })();
+          return '/api/seg?u=' + encodeURIComponent(seg);
+        });
+        rt('hls', 'ok ' + r.body.length + 'b/' + lines.filter(l => l.trim() && !l.startsWith('#')).length + 'seg');
+        const out = Buffer.from(lines.join('\n'), 'utf8');
+        res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Content-Length': String(out.length), 'Cache-Control': 'no-store' });
+        return res.end(out);
+      } catch (e) {
+        rt('hls-err', String((e && e.message) || e).slice(0, 46));
+        return json(res, 200, { code: 0, msg: 'hls ' + String((e && e.message) || e).slice(0, 40) });
+      }
     }
 
     if (u.pathname === '/api/seg') {
       const raw = q.get('u') || '';
-      if (!/^https?:/i.test(raw)) return json(res, 400, { code: 0, msg: 'bad u' });
-      const r = await fetchBinary(raw);
-      if (r.status !== 200) return json(res, r.status || 502, { code: 0, msg: 'seg ' + r.status });
-      res.writeHead(200, { 'Content-Type': 'video/MP2T', 'Content-Length': String(r.body.length), 'Cache-Control': 'no-store' });
-      return res.end(r.body);
+      if (!/^https?:/i.test(raw)) { rt('seg', 'bad-u'); return json(res, 400, { code: 0, msg: 'bad u' }); }
+      try {
+        const r = await fetchBinary(raw);
+        if (r.status !== 200) { rt('seg', 'up ' + r.status); return json(res, r.status || 502, { code: 0, msg: 'seg ' + r.status }); }
+        rt('seg', 'ok ' + r.body.length + 'b/' + (r.body.slice(0, 4).toString('hex') || '?'));
+        res.writeHead(200, { 'Content-Type': 'video/MP2T', 'Content-Length': String(r.body.length), 'Cache-Control': 'no-store' });
+        return res.end(r.body);
+      } catch (e) {
+        rt('seg-err', String((e && e.message) || e).slice(0, 46));
+        return json(res, 200, { code: 0, msg: 'seg ' + String((e && e.message) || e).slice(0, 40) });
+      }
     }
 
     return json(res, 404, { code: 0, msg: 'route_not_found' });
