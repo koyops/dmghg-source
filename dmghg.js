@@ -2,6 +2,9 @@
 // DMGHG 本地源 · CatPaw 单文件 bundle（Node 18 兼容，内联加解密与业务层）。
 const nodeCrypto = require('node:crypto');
 const net = require('node:net');
+const http = require('node:http');
+const https = require('node:https');
+const nodePath = require('node:path');
 const { URL } = require('node:url');
 
 // DMGHG 本地源 - 加解密工具（Node 18 兼容，仅用 node:crypto）。
@@ -183,6 +186,35 @@ function httpGet(urlStr, headers, timeoutMs = 15000) {
   });
 }
 
+// ===== 本地播放代理：拉取上游 m3u8/分片，纠正伪装后缀与类型，供播放器解封装 =====
+const SELF_HASH = (() => {
+  try { const b = nodePath.basename(__dirname); return /^[a-f0-9]{64}$/.test(b) ? b : ''; }
+  catch (_) { return ''; }
+})();
+const PROXY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
+
+function fetchBinary(urlStr, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    let u; try { u = new URL(urlStr); } catch (e) { return reject(e); }
+    const lib = u.protocol === 'https:' ? https : http;
+    const req = lib.request(urlStr, { method: 'GET', headers: { 'User-Agent': PROXY_UA, 'Accept-Encoding': 'identity' }, timeout: timeoutMs }, resp => {
+      const chunks = []; let size = 0;
+      resp.on('data', d => { size += d.length; if (size > 64 * 1024 * 1024) { resp.destroy(); reject(new Error('too_large')); } else chunks.push(d); });
+      resp.on('end', () => resolve({ status: resp.statusCode, contentType: String(resp.headers['content-type'] || ''), body: Buffer.concat(chunks) }));
+      resp.on('error', reject);
+    });
+    req.on('timeout', () => req.destroy(new Error('http_timeout')));
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+// 上游 m3u8 直链包成本地 catpaw 代理地址；非真机（无 64hex hash）回退直链。
+function proxyM3u8(remoteUrl) {
+  if (!SELF_HASH || !/^https?:/i.test(remoteUrl)) return remoteUrl;
+  return `catpaw://${SELF_HASH}/api/hls?u=${encodeURIComponent(remoteUrl)}`;
+}
+
 // ===== 响应解密 =====
 function apiDecrypt(body) {
   const txt = typeof body === 'string' ? body.trim() : JSON.stringify(body);
@@ -331,7 +363,7 @@ async function resolvePlayLine(t) {
 
   // 直链直接返回
   if (Number(t.ps ?? 1) === 0 && url.startsWith('http')) {
-    return [{ name: clean(t.resolution ?? '') || '默认', url, headers: t.lua_header ?? {} }];
+    return [{ name: clean(t.resolution ?? '') || '默认', url: proxyM3u8(url), headers: t.lua_header ?? {} }];
   }
   if (!parseStr.includes('wrap_md5_id') || !parseStr.includes('build_api_client_headers')) {
     throw new Error('暂不支持此线路的播放解析规则: ' + parseStr.slice(0, 80));
@@ -396,8 +428,8 @@ async function resolvePlayLine(t) {
     if (!O.startsWith('http')) continue;
     results.push({
       name: clean([item.desc ?? '', item.title ?? ''].filter(Boolean).join(' ')) || '默认',
-      url: O,
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+      url: proxyM3u8(O),
+      headers: { 'User-Agent': PROXY_UA },
     });
   }
   if (!results.length) throw new Error('上游未返回可播放的媒体地址');
@@ -463,7 +495,7 @@ async function toMaccmsVod(data) {
       ? `已解析 ${okEps}/${totalEps} 集` + (errs ? `；失败：${errs}` : '')
       : `全部解析失败 ${totalEps} 集：${errs}`;
   }
-  const diagTag = `【v5 n${diag.node} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}】`;
+  const diagTag = `【v6 n${diag.node} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
@@ -514,7 +546,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v5',
+          name: '动漫共和国·v6',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
@@ -535,6 +567,31 @@ async function handle(req, res) {
       if (wd) return json(res, 200, maccmsResponse(await search(wd)));
       const items = await listVods(tid, pg, limit);
       return json(res, 200, pagedResponse(items, pg, limit));
+    }
+
+    if (u.pathname === '/api/hls') {
+      const raw = q.get('u') || '';
+      if (!/^https?:/i.test(raw)) return json(res, 400, { code: 0, msg: 'bad u' });
+      const r = await fetchBinary(raw);
+      if (r.status !== 200) return json(res, r.status || 502, { code: 0, msg: 'upstream ' + r.status });
+      const lines = r.body.toString('utf8').split('\n').map(line => {
+        const t = line.trim();
+        if (!t || t.startsWith('#')) return line;
+        const seg = /^https?:/i.test(t) ? t : (() => { try { return new URL(t, raw).href; } catch (_) { return t; } })();
+        return '/api/seg?u=' + encodeURIComponent(seg);
+      });
+      const out = Buffer.from(lines.join('\n'), 'utf8');
+      res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8', 'Content-Length': String(out.length), 'Cache-Control': 'no-store' });
+      return res.end(out);
+    }
+
+    if (u.pathname === '/api/seg') {
+      const raw = q.get('u') || '';
+      if (!/^https?:/i.test(raw)) return json(res, 400, { code: 0, msg: 'bad u' });
+      const r = await fetchBinary(raw);
+      if (r.status !== 200) return json(res, r.status || 502, { code: 0, msg: 'seg ' + r.status });
+      res.writeHead(200, { 'Content-Type': 'video/MP2T', 'Content-Length': String(r.body.length), 'Cache-Control': 'no-store' });
+      return res.end(r.body);
     }
 
     return json(res, 404, { code: 0, msg: 'route_not_found' });
