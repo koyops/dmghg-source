@@ -220,6 +220,23 @@ function proxyM3u8(remoteUrl) {
   return `catpaw://${SELF_HASH}/api/hls?u=${encodeURIComponent(remoteUrl)}`;
 }
 
+// 取证：detail 阶段后台自连上游 m3u8 + 首片，记录真机 NodeMobile 出站健康度到 rtLog。
+async function probeOutbound(rawUrl) {
+  if (!/^https?:/i.test(rawUrl)) { rt('probe-hls', 'bad-u'); return; }
+  try {
+    const r = await fetchBinary(rawUrl, 5000);
+    const segLines = r.body.toString('utf8').split('\n').filter(l => l.trim() && !l.startsWith('#'));
+    rt('probe-hls', 'up' + r.status + ' ' + r.body.length + 'b/' + segLines.length + 'seg');
+    if (!segLines.length) return;
+    const first = /^https?:/i.test(segLines[0]) ? segLines[0].trim() : (() => { try { return new URL(segLines[0].trim(), rawUrl).href; } catch (_) { return ''; } })();
+    if (!first) { rt('probe-seg', 'bad-rel'); return; }
+    const s = await fetchBinary(first, 5000);
+    rt('probe-seg', 'up' + s.status + ' ' + s.body.length + 'b/' + s.body.slice(0, 4).toString('hex'));
+  } catch (e) {
+    rt('probe-err', String((e && e.message) || e).slice(0, 46));
+  }
+}
+
 // ===== 响应解密 =====
 function apiDecrypt(body) {
   const txt = typeof body === 'string' ? body.trim() : JSON.stringify(body);
@@ -434,6 +451,7 @@ async function resolvePlayLine(t) {
     results.push({
       name: clean([item.desc ?? '', item.title ?? ''].filter(Boolean).join(' ')) || '默认',
       url: proxyM3u8(O),
+      raw: O,
       headers: { 'User-Agent': PROXY_UA },
     });
   }
@@ -447,7 +465,7 @@ async function resolveDirect(vodId, play, part) {
   catch (e) { throw new Error('[play接口] ' + String((e && e.message) || e).slice(0, 50)); }
   let lastErr = '此剧集暂无可用线路';
   for (const t of lines) {
-    try { const rs = await resolvePlayLine(t); for (const r of rs) return r.url; }
+    try { const rs = await resolvePlayLine(t); for (const r of rs) return { url: r.url, raw: r.raw || '' }; }
     catch (e) { lastErr = '[解析] ' + String((e && e.message) || e).slice(0, 50); }
   }
   throw new Error(lastErr);
@@ -473,7 +491,7 @@ async function toMaccmsVod(data) {
   const vodId = data.id;
   const fromList = [], urlList = [];
   let totalEps = 0, okEps = 0;
-  let firstUrl = '';
+  let firstUrl = '', firstRaw = '';
   const errSet = new Set();
   for (const u of parts) {
     if (!u.play || !Array.isArray(u.part)) continue;
@@ -486,7 +504,13 @@ async function toMaccmsVod(data) {
     const epUrls = [];
     for (const r of resolved) {
       totalEps++;
-      if (r && r[1]) { okEps++; if (!firstUrl) firstUrl = r[1]; epUrls.push(`${r[0]}$${r[1]}`); }
+      if (r && r[1]) {
+        const d = r[1];
+        okEps++;
+        if (!firstUrl) firstUrl = d.url;
+        if (!firstRaw && d.raw) firstRaw = d.raw;
+        epUrls.push(`${r[0]}$${d.url}`);
+      }
       else if (r && r[2]) { errSet.add(r[2]); }
     }
     if (epUrls.length) {
@@ -494,6 +518,8 @@ async function toMaccmsVod(data) {
       urlList.push(epUrls.join('#'));
     }
   }
+  // 后台自连首集上游做出站探测，不阻塞详情响应；结果写 rtLog，下次详情带出。
+  if (firstRaw) { probeOutbound(firstRaw).catch(() => {}); }
   let remarks = '';
   if (totalEps > 0) {
     const errs = [...errSet].slice(0, 3).join(' | ');
@@ -503,8 +529,9 @@ async function toMaccmsVod(data) {
   }
   const proxyTag = SELF_HASH ? 'proxy:on' : 'proxy:off';
   const epPreview = firstUrl ? ' u:' + firstUrl.slice(0, 40) : '';
+  const rawPreview = firstRaw ? ' r:' + firstRaw.slice(0, 28) : '';
   const logPreview = rtLog.length ? ' log:[' + rtLog.slice(-5).join(' ') + ']' : '';
-  const diagTag = `【v6.2 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${epPreview}${logPreview}】`;
+  const diagTag = `【v6.3 n${diag.node} ${proxyTag} b:${diag.base} p:${diag.play} m:${diag.m3u8} s:${diag.seg}${epPreview}${rawPreview}${logPreview}】`;
   const diagLine = remarks ? `${diagTag} ${remarks}` : diagTag;
   return {
     vod_id: String(data.id ?? ''),
@@ -555,7 +582,7 @@ async function handle(req, res) {
       return json(res, 200, {
         sites: [{
           key: 'dmghg',
-          name: '动漫共和国·v6.2',
+          name: '动漫共和国·v6.3',
           type: 4,
           api: loopback + '/api/vod',
           searchable: 1,
@@ -575,8 +602,17 @@ async function handle(req, res) {
       // 壳 CatPaw 二次解析：详情阶段每条地址被包成 mmpaw://play?id=<成品地址>&flag=，
       // 播放时回到本端点取 play，原样回显成品地址（catpaw 代理链或 http 直链）。
       if (play) {
+        let rawO = '';
+        try {
+          const qm = play.indexOf('?');
+          if (qm >= 0) {
+            for (const kv of play.slice(qm + 1).split('&')) {
+              if (kv.startsWith('u=')) rawO = decodeURIComponent(kv.slice(2));
+            }
+          } else if (/^https?:/i.test(play)) rawO = play;
+        } catch (_) {}
         const kind = /^catpaw:/i.test(play) ? 'catpaw' : (/^https?:/i.test(play) ? 'http' : 'bad');
-        rt('play', kind + ':' + play.slice(0, 28));
+        rt('play', kind + ':len' + play.length + (rawO ? ' raw:' + rawO.slice(0, 24) : ''));
         if (kind !== 'bad') {
           return json(res, 200, { url: play, parse: 0, jx: 0, header: { 'User-Agent': PROXY_UA } });
         }
